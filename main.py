@@ -340,7 +340,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # not a JWKS to reject.
             if wp_jwks in ("", {}) or (isinstance(wp_jwks, str) and not wp_jwks.strip()):
                 wp_jwks = None
-            if raw_ml is None and not ml_b64 and wp_jwks is None:
+            # The strict WIA platforms mirror privasys.id's IDP_WIA_STRICT_PLATFORMS.
+            strict = body.get("wia_strict_platforms")
+            if raw_ml is None and not ml_b64 and wp_jwks is None and strict is None:
                 self._json(400, {"error": "master_list_cms (base64 ICAO CSCA Master List) is required"})
                 return
             import base64
@@ -350,6 +352,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 trust_anchors.set_anchors(master_list.verify_and_extract(base64.b64decode(ml_b64)))
             if wp_jwks is not None:
                 wia.set_jwks(wp_jwks if isinstance(wp_jwks, dict) else json.loads(wp_jwks))
+            if strict is not None:
+                wia.set_strict_platforms(strict)
             # The freeze only lifts once the CSCA anchors exist (a JWKS alone
             # cannot operate — Passive Authentication needs the CSCAs). This also
             # holds for a JWKS-only follow-up call against already-persisted anchors.
@@ -785,6 +789,7 @@ if __name__ == "__main__":
     if not _port:
         raise SystemExit("PORT environment variable is required")
     port = int(_port)
+    threading.Thread(target=wia.log_counts_forever, daemon=True).start()
     server = http.server.HTTPServer(("0.0.0.0", port), Handler)
     print(f"identity-verifier listening on :{port} (kid={_SIGNING_KEY.kid}, configured={_CONFIGURED})")
     server.serve_forever()

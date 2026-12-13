@@ -123,6 +123,10 @@ def verify_wia(token: str, holder_pub_raw: bytes) -> dict:
     jwks = keys()
     if not jwks:
         raise ValueError("no wallet-provider keys configured")
+    # The wallet-provider keys also sign privasys.id's iOS key attestation
+    # statements; the typ keeps the two apart.
+    if _header(token).get("typ") != config.WIA_TYP:
+        raise ValueError("not a Wallet Instance Attestation")
     claims = crypto.verify_jwt_jwks(token, jwks)
 
     exp = claims.get("exp")
@@ -138,4 +142,90 @@ def verify_wia(token: str, holder_pub_raw: bytes) -> dict:
     holder_jwk = crypto.PublicKey.from_raw(holder_pub_raw).jwk_public()
     if crypto.normalize_ec_jwk(jwk) != holder_jwk:
         raise ValueError("WIA cnf.jwk does not match the holder key")
+    check_level(claims)
     return claims
+
+
+# ── WIA level per platform (Security, 2026-12-13) ─────────────────────────
+#
+# privasys.id marks a WIA whose device attestation it could not check as
+# level "unverified" (soft mode). On a platform privasys.id has made strict
+# (its IDP_WIA_STRICT_PLATFORMS, mirrored here from the same value through
+# /configure), an unverified WIA, or one with no level, is refused. On any
+# other platform it is only counted (platform and wallet version, nothing
+# else), so no wallet loses a supported feature before its platform goes
+# strict.
+
+LEVEL_UNVERIFIED = "unverified"
+PLATFORMS = ("android", "ios")
+
+_COUNTS: dict[str, int] = {}
+_COUNTS_LOCK = threading.Lock()
+
+
+def _header(token: str) -> dict:
+    try:
+        h = json.loads(crypto.b64u_decode(token.split(".")[0]))
+    except (ValueError, IndexError, json.JSONDecodeError) as exc:
+        raise ValueError("malformed WIA header") from exc
+    if not isinstance(h, dict):
+        raise ValueError("malformed WIA header")
+    return h
+
+
+def _strict_path() -> Path:
+    return _path().with_name("wia_strict_platforms.json")
+
+
+def strict_platforms() -> list[str]:
+    try:
+        doc = json.loads(_strict_path().read_bytes())
+    except FileNotFoundError:
+        return []
+    return [p for p in doc if p in PLATFORMS] if isinstance(doc, list) else []
+
+
+def set_strict_platforms(platforms: list) -> None:
+    """Persist the strict platforms (a /configure input, owner-gated)."""
+    if not isinstance(platforms, list) or any(p not in PLATFORMS for p in platforms):
+        raise ValueError(f"wia_strict_platforms must be a list drawn from {PLATFORMS}")
+    with _LOCK:
+        path = _strict_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_bytes(json.dumps(sorted(set(platforms))).encode())
+        tmp.replace(path)
+
+
+def _clean(s) -> str:
+    s = str(s or "none")[:32]
+    return "".join(c if "!" <= c <= "~" else "?" for c in s)
+
+
+def check_level(claims: dict) -> None:
+    level = claims.get("level") or ""
+    if level and level != LEVEL_UNVERIFIED:
+        return
+    platform = claims.get("platform") or ""
+    strict = strict_platforms()
+    if platform in strict or (not platform and strict):
+        raise ValueError("this wallet's device attestation is not verified; update the wallet")
+    key = f"{_clean(platform)} {_clean(claims.get('wallet_version'))}"
+    with _COUNTS_LOCK:
+        _COUNTS[key] = _COUNTS.get(key, 0) + 1
+
+
+def take_counts() -> list[str]:
+    """'platform version count' lines since the last call, then reset."""
+    with _COUNTS_LOCK:
+        out = sorted(f"{k} {n}" for k, n in _COUNTS.items())
+        _COUNTS.clear()
+    return out
+
+
+def log_counts_forever(interval: float = 3600.0) -> None:
+    """Log the unverified-WIA counts hourly (run in a daemon thread)."""
+    while True:
+        time.sleep(interval)
+        for line in take_counts():
+            print(f"identity-verifier: unverified WIAs (platform version count): {line}", flush=True)

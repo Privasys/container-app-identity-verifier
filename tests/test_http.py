@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 import fixtures
 import main
-from verifier import biometrics, config, crypto, master_list, receipt
+from verifier import biometrics, config, crypto, master_list, receipt, wia
 
 
 def _configure_with_csca(base, monkeypatch, cscas, wallet_provider_jwks=None):
@@ -738,3 +738,66 @@ def test_rebind_challenge_is_single_use(server, monkeypatch):
     assert _req(base, "POST", "/rebind", body)[0] == 200
     st, err = _req(base, "POST", "/rebind", body)
     assert st == 400 and "already used" in err["error"]
+
+
+def _wia_with(signer, holder_pub_raw, *, typ=None, **claims):
+    payload = {
+        "cnf": {"jwk": crypto.PublicKey.from_raw(holder_pub_raw).jwk_public()},
+        "iat": int(time.time()), "exp": int(time.time()) + 3600,
+    }
+    payload.update(claims)
+    return crypto.jws_sign(payload, signer, typ or config.WIA_TYP)
+
+
+def test_wia_strict_per_platform(server, monkeypatch):
+    # An unverified WIA is counted until its platform goes strict (in step with
+    # privasys.id's IDP_WIA_STRICT_PLATFORMS), then refused; a missing level
+    # counts as unverified once a platform is strict.
+    base = server
+    monkeypatch.setattr(config, "REQUIRE_WIA", True)
+    sod, dg1, signer = _configure_for_wia(base, monkeypatch)
+
+    def verify(wia_jwt, holder):
+        return _req(base, "POST", "/verify-identity", {
+            "holder_pub": crypto.b64u_encode(holder.public().raw()),
+            "sod": _b64(sod), "data_groups": {"1": _b64(dg1)}, "wia": wia_jwt,
+        })
+
+    h = crypto.SigningKey.generate()
+    ios_unverified = _wia_with(signer, h.public().raw(), level="unverified", platform="ios", wallet_version="1.9.0")
+    wia.take_counts()
+    st, out = verify(ios_unverified, h)
+    assert st == 200, out
+    assert wia.take_counts() == ["ios 1.9.0 1"]
+
+    st, out = _req(base, "POST", "/configure", {"wia_strict_platforms": ["ios"]})
+    assert st == 200, out
+    st, out = verify(ios_unverified, h)
+    assert st == 400 and "not verified" in str(out)
+    st, out = verify(_wia_with(signer, h.public().raw(), platform="ios"), h)
+    assert st == 400, out  # no level, strict platform
+    st, out = verify(_wia_with(signer, h.public().raw(), level="unverified"), h)
+    assert st == 400, out  # no platform while a platform is strict
+    st, out = verify(_wia_with(signer, h.public().raw(), level="unverified", platform="android"), h)
+    assert st == 200, out  # android is not strict yet
+    st, out = verify(_wia_with(signer, h.public().raw(), level="app-attest", platform="ios"), h)
+    assert st == 200, out
+
+    st, out = _req(base, "POST", "/configure", {"wia_strict_platforms": ["windows"]})
+    assert st == 400, out
+
+
+def test_wia_refuses_other_typ(server, monkeypatch):
+    # privasys.id's iOS key attestation statement is signed by the same key: a
+    # token of any other typ is never a WIA.
+    base = server
+    monkeypatch.setattr(config, "REQUIRE_WIA", True)
+    sod, dg1, signer = _configure_for_wia(base, monkeypatch)
+    h = crypto.SigningKey.generate()
+    for typ in ("privasys-key-attestation+jwt", "JWT"):
+        st, out = _req(base, "POST", "/verify-identity", {
+            "holder_pub": crypto.b64u_encode(h.public().raw()),
+            "sod": _b64(sod), "data_groups": {"1": _b64(dg1)},
+            "wia": _wia_with(signer, h.public().raw(), typ=typ, level="strongbox"),
+        })
+        assert st == 400, (typ, out)
